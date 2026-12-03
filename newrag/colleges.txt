@@ -49,11 +49,3 @@ https://en.wikipedia.org/wiki/Rutgers_University–New_Brunswick
 https://en.wikipedia.org/wiki/University_of_California,_Santa_Barbara
 https://en.wikipedia.org/wiki/University_of_Maryland,_College_Park
 https://en.wikipedia.org/wiki/University_of_Rochester
-https://en.wikipedia.org/wiki/University_of_Washington
-https://en.wikipedia.org/wiki/University_of_Georgia
-https://en.wikipedia.org/wiki/Virginia_Tech
-https://en.wikipedia.org/wiki/College_of_William_%26_Mary
-https://en.wikipedia.org/wiki/Pennsylvania_State_University
-https://en.wikipedia.org/wiki/Purdue_University
-https://en.wikipedia.org/wiki/Santa_Clara_University
-https://en.wikipedia.org/wiki/University_of_Miami
