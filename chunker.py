@@ -32,7 +32,7 @@ import re
 
 MAX_CHARS = 600
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_DATA_DIR = os.path.join(HERE, "..", "data")
+DEFAULT_DATA_DIR = os.path.join(HERE, "data")
 
 # "== Title ==", "=== Title ===", ... on a line of their own.
 HEADING_RE = re.compile(r"^\s*(={2,6})\s*(.+?)\s*=+\s*$")

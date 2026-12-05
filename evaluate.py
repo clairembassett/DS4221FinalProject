@@ -16,7 +16,7 @@ into the eval_questions table on every run:
     source_team       own | partner
     answer_pattern    optional regex the answering passage contains (1890|1857)
 
-Scores, each averaged over questions:
+Scores, each averaged over questions: 
 
     recall@k     share of the relevant documents that appear in the top k
                  chunks (the assignment's document-level labels)

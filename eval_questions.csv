@@ -1,0 +1,15 @@
+q_id,question,relevant_doc_ids,author,answer_pattern
+01,When was the University of Chicago founded?,wp:32127,own,1890|1857
+02,What are Georgia Tech's sports teams called?,wp:28486339,own,Yellow Jackets
+03,Who founded MIT?,wp:18879,iliana,own,Rogers
+04,When was Stanford University founded and by whom?,wp:26977,own,1885
+05,When was Harvard founded?,wp:18426501,own,1636
+06,What are Notre Dame's athletic teams known as?,wp:146269,own,Fighting Irish
+07,When did Johns Hopkins University open?,wp:38420,own,1876
+08,Who was the first president of Johns Hopkins University?,wp:38420,own,Gilman
+09,How did William Marsh Rice die?,wp:25813,own,murder
+10,Who established Carnegie Mellon University?,wp:48093,partner,Andrew Carnegie
+11,How large is Yale's endowment?,wp:34273,partner,54\.5 billion
+12,How much did Duke spend on research in 2024?,wp:53273,partner,1\.5 billion
+13,Who donated money to found the new University of Chicago in 1890?,wp:32127,partner,Rockefeller
+14,Who is considered the father of the University of Virginia?,wp:59801,partner,Thomas Jefferson

@@ -25,7 +25,7 @@ import datetime
 import hashlib
 import time
 
-from chunker import DEFAULT_DATA_DIR, MAX_CHARS, chunk_document, load_documents
+from chunker import DEFAULT_DATA_DIR, MAX_CHARS, chunk_document, load_documents 
 from db import connect
 
 

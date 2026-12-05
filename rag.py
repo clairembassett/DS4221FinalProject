@@ -123,7 +123,7 @@ class VectorRetriever:
 
     def __init__(self, con, kind: str = "ivf", model: str = "minilm",
                  config: str = DEFAULT_CONFIG, probe: int = DEFAULT_PROBE):
-        from index import load_brute, load_ivf
+        from a4index import load_brute, load_ivf
         self.con, self.kind, self.config, self.probe = con, kind, config, probe
         self.model = resolve_model(model)
         self.embedder = make_embedder(self.model)
