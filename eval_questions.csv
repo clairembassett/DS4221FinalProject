@@ -1,7 +1,7 @@
 q_id,question,relevant_doc_ids,author,answer_pattern
 01,When was the University of Chicago founded?,wp:32127,own,1890|1857
 02,What are Georgia Tech's sports teams called?,wp:28486339,own,Yellow Jackets
-03,Who founded MIT?,wp:18879,iliana,own,Rogers
+03,Who founded MIT?,wp:18879,own,Rogers
 04,When was Stanford University founded and by whom?,wp:26977,own,1885
 05,When was Harvard founded?,wp:18426501,own,1636
 06,What are Notre Dame's athletic teams known as?,wp:146269,own,Fighting Irish

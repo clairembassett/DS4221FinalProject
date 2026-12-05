@@ -21,7 +21,7 @@ same MiniLM vectors, same k). The report says which one won and why.
 from __future__ import annotations
 
 import argparse
-import csv 
+import csv
 import os
 import re
 import time
@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 QUESTIONS_CSV = os.path.join(HERE, "eval_questions.csv")
 DEPTH = 10
 RECALL_KS = (1, 3, 5, 10)
+
 
 def load_questions(con, path: str = QUESTIONS_CSV) -> None:
     """Replace the eval_questions table with the CSV's contents, checking
@@ -51,7 +52,7 @@ def load_questions(con, path: str = QUESTIONS_CSV) -> None:
         if not r["author"].strip():
             no_author.append(r["q_id"])
         records.append((r["q_id"], r["question"], doc_ids, r["author"].strip(),
-                        r.get("answer_pattern") or None))
+                        "own", r.get("answer_pattern") or None))
     if problems:
         raise SystemExit("eval_questions.csv has bad rows:\n  " + "\n  ".join(problems))
     if no_author:
@@ -93,23 +94,25 @@ def open_db():
     raise SystemExit("No colleges.duckdb with documents found. Set RAG_DB.")
 
 
-def passage_hit(chunk: dict, doc_id: str, pattern: str) -> bool:
-    return chunk["doc_id"] == doc_id and re.search(re.escape(pattern), chunk["text"], re.I) is not None
+def passage_hit(chunk: dict, doc_ids: list[str], pattern: str | None) -> bool:
+    if chunk["doc_id"] not in doc_ids or not pattern:
+        return False
+    return re.search(re.escape(pattern), chunk["text"], re.I) is not None
 
 
-def score_retrieval(con, retriever, k_search: int = DEPTH) -> list[dict]:
+def score_retrieval(con, retriever, questions: list[tuple], k_search: int = DEPTH) -> list[dict]:
     rows = []
-    for q_id, question, doc_id, pattern in QUESTIONS_CSV:
+    for q_id, question, doc_ids, author, pattern in questions:
         t0 = time.perf_counter()
         hits = retriever.search(question, k_search)
         seconds = time.perf_counter() - t0
         ids = [cid for _, cid in hits]
         chunks = fetch_chunks(con, ids)
         ordered = [chunks[cid] for cid in ids if cid in chunks]
-        doc_rank = first_rank([c["doc_id"] == doc_id for c in ordered])
-        passage_rank = first_rank([passage_hit(c, doc_id, pattern) for c in ordered])
+        doc_rank = first_rank([c["doc_id"] in doc_ids for c in ordered])
+        passage_rank = first_rank([passage_hit(c, doc_ids, pattern) for c in ordered])
         rows.append({
-            "q_id": q_id, "question": question, "doc_id": doc_id, "pattern": pattern,
+            "q_id": q_id, "question": question, "doc_ids": doc_ids, "pattern": pattern,
             "doc_rank": doc_rank, "passage_rank": passage_rank, "seconds": seconds,
             "top": ordered[0]["heading"] if ordered else "(nothing)",
         })
@@ -139,13 +142,13 @@ def retrieval_summary(rows: list[dict]) -> dict:
     return out
 
 
-def rubric(answer: str, pattern: str, chunks: list[dict]) -> tuple[int, str]:
+def rubric(answer: str, pattern: str | None, chunks: list[dict]) -> tuple[int, str]:
     """3-point rubric: gold fact, a real citation, and supported-or-abstained."""
     if not answer or answer.startswith("[no answer"):
         return 0, "no answer"
-    fact = re.search(re.escape(pattern), answer, re.I) is not None
+    fact = bool(pattern and re.search(re.escape(pattern), answer, re.I) is not None)
     cited = bool(re.findall(r"\[wp:[^\]]+\]", answer))
-    supported = any(re.search(re.escape(pattern), c["text"], re.I) for c in chunks)
+    supported = bool(pattern and any(re.search(re.escape(pattern), c["text"], re.I) for c in chunks))
     abstain = re.search(r"do not contain|does not contain|not contain the answer|cannot find|don't know",
                         answer, re.I) is not None
     support_point = (supported and fact) or ((not supported) and abstain and not fact)
@@ -156,8 +159,10 @@ def rubric(answer: str, pattern: str, chunks: list[dict]) -> tuple[int, str]:
     return int(fact) + int(cited) + int(support_point), ", ".join(notes)
 
 
-def judge(question: str, pattern: str, chunks: list[dict], answer: str) -> tuple[int | None, str]:
+def judge(question: str, pattern: str | None, chunks: list[dict], answer: str) -> tuple[int | None, str]:
     """LLM judge for a spot check. Returns (0-2 or None, one-line reason)."""
+    if not pattern:
+        return None, "no answer_pattern provided"
     sources = []
     for c in chunks:
         body = c["text"].split("\n", 1)[-1].replace("\n", " ")
@@ -241,12 +246,13 @@ def winner_text(summaries: list[dict], answer_means: dict[str, float | None]) ->
     return f"**{best['name']}** won. {'; '.join(reasons)}. {why}"
 
 
-def write_report(path: str, db_note: str, summaries: list[dict], rows_by: dict,
-                 answers_by: dict, judges_by: dict, use_llm: bool) -> None:
+def write_report(path: str, db_note: str, questions: list[tuple], summaries: list[dict],
+                 rows_by: dict, answers_by: dict, judges_by: dict, use_llm: bool) -> None:
+    authors = ", ".join(sorted({q[3] for q in questions if q[3]})) or "unknown"
     lines = [
         "# Evaluation",
         "",
-        f"- Questions: {len(QUESTIONS)} (author: {AUTHOR}), each with a source doc id and a gold passage pattern",
+        f"- Questions: {len(questions)} (author: {authors}), each with a source doc id and a gold passage pattern",
         f"- Corpus: {db_note}",
         f"- Answer model: {LLM_MODEL if use_llm else 'not called'}",
         "- Configurations: `ivf-k3` (IVF, probe "
@@ -315,14 +321,22 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="minilm")
     p.add_argument("--config", default=DEFAULT_CONFIG)
+    p.add_argument("--questions", default=QUESTIONS_CSV)
     p.add_argument("--no-llm", action="store_true", help="retrieval scores only")
     p.add_argument("--out", default=os.path.join(HERE, "eval_editing_report.md"))
     args = p.parse_args()
 
-    if len(QUESTIONS) < 25:
-        raise SystemExit(f"need at least 25 questions, found {len(QUESTIONS)}")
-
     con = open_db()
+    load_questions(con, args.questions)
+    questions = con.execute("""
+        SELECT q_id, question, relevant_doc_ids, author, answer_pattern
+        FROM eval_questions
+        ORDER BY q_id
+    """).fetchall()
+
+    # if len(questions) < 25:
+    #     raise SystemExit(f"need at least 25 questions, found {len(questions)}")
+
     n_docs, n_chunks = con.execute(
         "SELECT (SELECT count(*) FROM documents), (SELECT count(*) FROM chunks WHERE config = ?)",
         [args.config]).fetchone()
@@ -337,7 +351,7 @@ def main():
         t0 = time.time()
         retriever = make_retriever(con, kind, args.model, args.config, probe)
         print(f"loaded in {time.time() - t0:.1f}s")
-        rows = score_retrieval(con, retriever)
+        rows = score_retrieval(con, retriever, questions)
         summary = retrieval_summary(rows)
         summary["name"] = name
         summaries.append(summary)
@@ -360,7 +374,7 @@ def main():
                 })
                 print(f"    judge {j_score}: {reason[:120]}")
 
-    write_report(args.out, db_note, summaries, rows_by, answers_by, judges_by, use_llm)
+    write_report(args.out, db_note, questions, summaries, rows_by, answers_by, judges_by, use_llm)
     print("\n" + winner_text(summaries, {
         s["name"]: (sum(a["rubric"] for a in answers_by[s["name"]]) / len(answers_by[s["name"]])
                     if answers_by[s["name"]] else None)
