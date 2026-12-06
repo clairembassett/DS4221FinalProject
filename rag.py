@@ -13,8 +13,9 @@ The pipeline, and where each stage lives:
 Retrievers (make_retriever):
     "ivf"    Lab 9 IVFIndex over sentence embeddings: the product
     "brute"  Lab 9 BruteForceIndex over the same embeddings: the exact baseline
-    "bm25"   keyword search (keyword.py), a non-vector baseline and the
-             keyword half of the hybrid-retrieval stretch goal
+    "bm25"   keyword search (keyword_search.py), a non-vector baseline
+    "hybrid" bm25 + ivf merged with Reciprocal Rank Fusion: the
+             hybrid-retrieval stretch goal (HybridRetriever)
 """
 
 from __future__ import annotations
@@ -151,11 +152,62 @@ class VectorRetriever:
         return [{**details[cid], "score": score} for score, cid in hits]
 
 
+RRF_K = 60        # Reciprocal Rank Fusion constant (Cormack et al., 2009)
+FUSION_POOL = 50  # results taken from each retriever before fusing
+
+
+class HybridRetriever:
+    """BM25 + vector search, merged with Reciprocal Rank Fusion (RRF).
+
+    Each retriever returns its top FUSION_POOL chunks. A chunk's fused score is
+
+        1 / (RRF_K + rank in vector results) + 1 / (RRF_K + rank in BM25 results)
+
+    where rank counts from 1, and a chunk missing from one list gets nothing
+    from that list. RRF uses ranks, not raw scores, because cosine scores
+    (about 0.3 to 0.8) and BM25 scores (about 5 to 30) are on different scales.
+    A chunk that both retrievers rank high wins; a chunk only one of them finds
+    can still make the top k if that one ranks it near the top.
+
+    The vector half uses the same saved IVF index as kind="ivf".
+    """
+
+    def __init__(self, con, model: str = "minilm", config: str = DEFAULT_CONFIG,
+                 probe: int = DEFAULT_PROBE, vector_kind: str = "ivf",
+                 pool: int = FUSION_POOL, rrf_k: int = RRF_K):
+        from keyword_search import BM25Retriever
+        self.con, self.kind, self.config, self.probe = con, "hybrid", config, probe
+        self.pool, self.rrf_k = pool, rrf_k
+        self.vector = VectorRetriever(con, vector_kind, model, config, probe)
+        self.bm25 = BM25Retriever(con, config)
+        self.model = self.vector.model
+
+    def search(self, question: str, k: int) -> list[tuple[float, str]]:
+        """Top k as (fused score, chunk_id), best first."""
+        pool = max(self.pool, k)
+        fused: dict[str, float] = {}
+        for hits in (self.vector.search(question, pool), self.bm25.search(question, pool)):
+            for rank, (_, chunk_id) in enumerate(hits, start=1):
+                fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (self.rrf_k + rank)
+        best = sorted(fused.items(), key=lambda item: (-item[1], item[0]))[:k]
+        return [(score, chunk_id) for chunk_id, score in best]
+
+    def retrieve(self, question: str, k: int = 3) -> list[dict]:
+        hits = self.search(question, k)
+        details = fetch_chunks(self.con, [cid for _, cid in hits])
+        return [{**details[cid], "score": score} for score, cid in hits]
+
+
+RETRIEVERS = ["ivf", "brute", "bm25", "hybrid"]   # choices for --retriever
+
+
 def make_retriever(con, kind: str = "ivf", model: str = "minilm",
                    config: str = DEFAULT_CONFIG, probe: int = DEFAULT_PROBE):
     if kind == "bm25":
         from keyword_search import BM25Retriever
         return BM25Retriever(con, config)
+    if kind == "hybrid":
+        return HybridRetriever(con, model, config, probe)
     return VectorRetriever(con, kind, model, config, probe)
 
 
