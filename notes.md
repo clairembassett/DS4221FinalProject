@@ -32,5 +32,10 @@ Step 5. python3 ask.py
 
 Step 6. python3 evaluate.py 
 
-    - kk 
+    - reports retrieval quality using recall@k and MRR, answer quality using LLM-judge and spot checks, and compares different model configurations 
+    - outputs to evaluation_report.md 
 
+Step 6. python3 performance.py
+
+    - calculates performance metrics such as index build time, queries per second, and recall-vs-speed tradeoff 
+    - outputs to performance_report.md 
