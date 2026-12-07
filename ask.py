@@ -5,6 +5,7 @@
     python3 ask.py --retrieve-only "Who founded MIT?"      # top-k chunks, no LLM
     python3 ask.py --retriever brute "Who founded MIT?"    # exact baseline
     python3 ask.py --retriever bm25 "Who founded MIT?"     # keyword baseline
+    python3 ask.py --retriever hybrid "Who founded MIT?"   # bm25 + ivf, rank fusion
     python3 ask.py                                         # interactive: load once, ask many
 
 Interactive mode is the one to use for the live demo: the model and index
@@ -21,7 +22,7 @@ import argparse
 import time
 
 from db import connect
-from rag import DEFAULT_CONFIG, DEFAULT_PROBE, answer, make_retriever
+from rag import DEFAULT_CONFIG, DEFAULT_PROBE, RETRIEVERS, answer, make_retriever
 
 
 def show_chunks(chunks: list[dict], full: bool = False) -> None:
@@ -56,7 +57,7 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("question", nargs="*", help="leave out for interactive mode")
     p.add_argument("-k", type=int, default=3, help="chunks to retrieve (default 3)")
-    p.add_argument("--retriever", choices=["ivf", "brute", "bm25"], default="ivf")
+    p.add_argument("--retriever", choices=RETRIEVERS, default="ivf")
     p.add_argument("--model", default="minilm", help="embedding model (default minilm)")
     p.add_argument("--config", default=DEFAULT_CONFIG, help="chunking config (default sec600)")
     p.add_argument("--probe", type=int, default=DEFAULT_PROBE,
