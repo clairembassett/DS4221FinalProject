@@ -13,8 +13,7 @@ into the eval_questions table on every run:
     q_id              own-01, partner-01, ...
     question          the question as a user would ask it
     relevant_doc_ids  doc_ids that answer it, separated by ";"   (wp:32127)
-    author            the team member who read the article and wrote the question
-    source_team       own | partner
+    author            the team member who wrote the question
     answer_pattern    optional regex the answering passage contains (1890|1857)
 
 Scores, each averaged over questions: 
@@ -64,8 +63,8 @@ def load_questions(con, path: str = QUESTIONS_CSV) -> None:
             problems.append(f"{r['q_id']}: unknown or missing doc ids {unknown or doc_ids}")
         if not r["author"].strip():
             no_author.append(r["q_id"])
-        records.append((r["q_id"], r["question"], doc_ids, r["author"].strip(),
-                        r["source_team"].strip() or "own", r.get("answer_pattern") or None))
+        records.append((r["q_id"], r["question"], doc_ids,
+                        r["author"].strip() or "own", r.get("answer_pattern") or None))
     if problems:
         raise SystemExit("eval_questions.csv has bad rows:\n  " + "\n  ".join(problems))
     if no_author:
@@ -73,7 +72,7 @@ def load_questions(con, path: str = QUESTIONS_CSV) -> None:
               "  The assignment requires questions written by a team member who read the\n"
               "  source; fill in the author column (or replace the question).\n")
     con.execute("DELETE FROM eval_questions")
-    con.executemany("INSERT INTO eval_questions VALUES (?, ?, ?, ?, ?, ?)", records)
+    con.executemany("INSERT INTO eval_questions VALUES (?, ?, ?, ?, ?)", records)
 
 
 def first_rank(flags: list[bool]) -> int | None:
@@ -95,11 +94,11 @@ def main():
     con = connect()
     load_questions(con, args.questions)
     retriever = make_retriever(con, args.retriever, args.model, args.config, args.probe)
-    where = "" if args.team == "all" else f"WHERE source_team = '{args.team}'"
-    questions = con.execute(f"""SELECT q_id, question, relevant_doc_ids, source_team,
+    where = "" if args.team == "all" else f"WHERE author = '{args.team}'"
+    questions = con.execute(f"""SELECT q_id, question, relevant_doc_ids, author,
                                        answer_pattern FROM eval_questions {where}
                                 ORDER BY q_id""").fetchall()
-
+ 
     label = args.retriever + ("" if args.retriever == "bm25" else f" {retriever.model}")
     if args.retriever in ("ivf", "hybrid"):          # hybrid searches the IVF index too
         label += f" probe={args.probe}"

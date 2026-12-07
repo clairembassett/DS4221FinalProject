@@ -8,8 +8,19 @@ q_id,question,relevant_doc_ids,author,answer_pattern
 07,When did Johns Hopkins University open?,wp:38420,own,1876
 08,Who was the first president of Johns Hopkins University?,wp:38420,own,Gilman
 09,How did William Marsh Rice die?,wp:25813,own,murder
-10,Who established Carnegie Mellon University?,wp:48093,partner,Andrew Carnegie
-11,How large is Yale's endowment?,wp:34273,partner,54\.5 billion
-12,How much did Duke spend on research in 2024?,wp:53273,partner,1\.5 billion
-13,Who donated money to found the new University of Chicago in 1890?,wp:32127,partner,Rockefeller
-14,Who is considered the father of the University of Virginia?,wp:59801,partner,Thomas Jefferson
+10,Who established Carnegie Mellon University?,wp:48093,own,Andrew Carnegie
+11,How large is Yale's endowment?,wp:34273,own,54\.5 billion
+12,How much did Duke spend on research in 2024?,wp:53273,own,1\.5 billion
+13,Who donated money to found the new University of Chicago in 1890?,wp:32127,own,Rockefeller
+14,Who is considered the father of the University of Virginia?,wp:59801,own,Thomas Jefferson
+15,How many Bachelors degrees are offered at UNC Chapel Hill as of 2007?,wp:89510,partner,71
+16,In what year did construction of Boston College’s Chestnut Hill campus begin?,wp:239811,partner,1909
+17,What university was the nation's first federally chartered university?,wp:101681,partner,Georgetown University
+18,How many acres is Northeastern University’s main campus?,wp:385997,partner,73
+19,How many total schools does Emory University have (including undergraduate; graduate; and professional schools)?,wp:42730,partner,9
+20,Which University of California campus began in 1907 as a Hatch Act-funded agricultural experiment station?,wp:31924,partner,University of California - Davis
+21,What conference is the Ohio State University in?,wp:22217,partner,Big Ten conference
+22,What is the name of Washington University in St.Louis’ independent student newspaper?,wp:58920,partner,Student Life
+23,In what year was Tufts University founded?,wp:84077,partner,1852
+24,In what year was Queen’s College renamed to Rutgers University?,wp:15977478,partner,1825
+25,What is the total number of faculty and students at Wakeforest University?,wp:239327,own,12708

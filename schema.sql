@@ -54,8 +54,7 @@ CREATE TABLE IF NOT EXISTS eval_questions (
     q_id             VARCHAR PRIMARY KEY,   -- 'own-01', 'partner-03'
     question         VARCHAR NOT NULL,
     relevant_doc_ids VARCHAR[] NOT NULL,    -- ['wp:32127']
-    author           VARCHAR NOT NULL,      -- team member who read the source and wrote the question
-    source_team      VARCHAR NOT NULL,      -- 'own' or 'partner' (the question swap)
+    author           VARCHAR NOT NULL,      -- team who wrote the question
     answer_pattern   VARCHAR                -- optional regex the answering passage contains, for passage-level scoring
 );
 
