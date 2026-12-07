@@ -3,6 +3,7 @@
     python3 evaluate.py                          # IVF over MiniLM (the product)
     python3 evaluate.py --retriever brute        # exact baseline, same vectors
     python3 evaluate.py --retriever bm25         # keyword baseline
+    python3 evaluate.py --retriever hybrid       # bm25 + ivf, rank fusion
     python3 evaluate.py --probe 2                # a faster, less exact IVF setting
     python3 evaluate.py --team partner           # only the partner team's questions
 
@@ -41,7 +42,7 @@ import re
 import time
 
 from db import connect
-from rag import DEFAULT_CONFIG, DEFAULT_PROBE, fetch_chunks, make_retriever
+from rag import DEFAULT_CONFIG, DEFAULT_PROBE, RETRIEVERS, fetch_chunks, make_retriever
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUESTIONS_CSV = os.path.join(HERE, "eval_questions.csv")
@@ -82,7 +83,7 @@ def first_rank(flags: list[bool]) -> int | None:
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--retriever", choices=["ivf", "brute", "bm25"], default="ivf")
+    p.add_argument("--retriever", choices=RETRIEVERS, default="ivf")
     p.add_argument("--model", default="minilm")
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--probe", type=int, default=DEFAULT_PROBE)
@@ -100,7 +101,7 @@ def main():
                                 ORDER BY q_id""").fetchall()
 
     label = args.retriever + ("" if args.retriever == "bm25" else f" {retriever.model}")
-    if args.retriever == "ivf":
+    if args.retriever in ("ivf", "hybrid"):          # hybrid searches the IVF index too
         label += f" probe={args.probe}"
     run_id = f"{datetime.datetime.now().isoformat(timespec='seconds')} {label} {args.config}"
 
@@ -123,7 +124,7 @@ def main():
                         question, chunks[ids[0]]["heading"] if ids else "(nothing)"))
         con.execute("INSERT INTO eval_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [run_id, q_id, args.retriever, retriever.model, args.config,
-                     args.probe if args.retriever == "ivf" else None,
+                     args.probe if args.retriever in ("ivf", "hybrid") else None,
                      ids, doc_rank, passage_rank, seconds])
 
     print(f"run: {run_id}\n")
@@ -157,3 +158,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
