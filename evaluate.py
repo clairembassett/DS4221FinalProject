@@ -1,52 +1,42 @@
-"""Score retrieval on the evaluation questions.
+"""Final evaluation: labeled questions, passage retrieval, and answer quality.
 
-    python3 evaluate.py                          # IVF over MiniLM (the product)
-    python3 evaluate.py --retriever brute        # exact baseline, same vectors
-    python3 evaluate.py --retriever bm25         # keyword baseline
-    python3 evaluate.py --retriever hybrid       # bm25 + ivf, rank fusion
-    python3 evaluate.py --probe 2                # a faster, less exact IVF setting
-    python3 evaluate.py --team partner           # only the partner team's questions
+    python3 evaluate-v2.py                 # IVF vs brute force, bm25, hybrid, plus LLM answers
+    python3 evaluate-v2.py --no-llm        # retrieval scores only
 
-Questions come from eval_questions.csv (one row per question) and are loaded
-into the eval_questions table on every run:
+Writes evaluation_report.md next to this file.
 
-    q_id              own-01, partner-01, ...
-    question          the question as a user would ask it
-    relevant_doc_ids  doc_ids that answer it, separated by ";"   (wp:32127)
-    author            the team member who wrote the question
-    answer_pattern    optional regex the answering passage contains (1890|1857)
+Retrieval (same idea as evaluate.py, but the hit is the passage, not only
+the document):
 
-Scores, each averaged over questions: 
+    recall@k    share of questions whose gold passage is in the top k chunks
+    MRR@10      1 / rank of the first chunk that matches that passage
 
-    recall@k     share of the relevant documents that appear in the top k
-                 chunks (the assignment's document-level labels)
-    MRR@10       1 / rank of the first chunk from a relevant document
-    passage@3    the top 3 contain a chunk from a relevant document that also
-                 matches answer_pattern: "found the right college but the
-                 wrong section" counts as a miss here (questions with a
-                 pattern only)
-    passage MRR  as MRR@10, but for that stricter match
-
-Every run's per-question results go into the eval_results table, so the
-failure analysis can be done with SQL afterwards. Misses are also printed.
+Answer quality uses the same prompt as milestone.py / ask.py, then a 3-point
+rubric on every answer. An LLM judge re-grades six spot-check questions
+(SCORE 0-2). The configurations compare IVF, brute force, BM25, and hybrid
+retrieval (top 3 chunks in the prompt). The report says which one won and why.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import datetime
 import os
 import re
 import time
 
 from db import connect
-from rag import DEFAULT_CONFIG, DEFAULT_PROBE, RETRIEVERS, fetch_chunks, make_retriever
+from rag import (DEFAULT_CONFIG, DEFAULT_PROBE, LLM_MODEL, build_prompt, call_llm,
+                 fetch_chunks, llm_configured, make_retriever)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUESTIONS_CSV = os.path.join(HERE, "eval_questions.csv")
-DEPTH = 10            # chunks retrieved per question
+DEPTH = 10
 RECALL_KS = (1, 3, 5, 10)
+
+
+def first_rank(flags: list[bool]) -> int | None:
+    return next((rank for rank, ok in enumerate(flags, start=1) if ok), None)
 
 
 def load_questions(con, path: str = QUESTIONS_CSV) -> None:
@@ -75,87 +65,339 @@ def load_questions(con, path: str = QUESTIONS_CSV) -> None:
     con.executemany("INSERT INTO eval_questions VALUES (?, ?, ?, ?, ?)", records)
 
 
-def first_rank(flags: list[bool]) -> int | None:
-    return next((rank for rank, ok in enumerate(flags, start=1) if ok), None)
+SPOT_CHECKS = {"01", "06", "11", "16", "21", "25"}
+
+# name, retriever kind, chunks passed to the LLM, IVF probe (ignored by brute/bm25)
+CONFIGS = [
+    ("ivf-k3", "ivf", 3, DEFAULT_PROBE),
+    ("brute-k3", "brute", 3, DEFAULT_PROBE),
+    ("bm25-k3", "bm25", 3, None),
+    ("hybrid-k3", "hybrid", 3, DEFAULT_PROBE),
+]
+
+
+def open_db():
+    """Use the DuckDB file that already holds the college corpus."""
+    candidates = []
+    if os.environ.get("RAG_DB"):
+        candidates.append(os.environ["RAG_DB"])
+    candidates += [
+        os.path.join(HERE, "colleges.duckdb"),
+    ]
+    seen = set()
+    for path in candidates:
+        if not path or path in seen or not os.path.exists(path):
+            continue
+        seen.add(path)
+        con = connect(path)
+        n = con.execute("SELECT count(*) FROM documents").fetchone()[0]
+        if n:
+            print(f"database: {path} ({n} documents)")
+            return con
+        con.close()
+    raise SystemExit("No colleges.duckdb with documents found. Set RAG_DB.")
+
+
+def passage_hit(chunk: dict, doc_ids: list[str], pattern: str | None) -> bool:
+    if chunk["doc_id"] not in doc_ids or not pattern:
+        return False
+    return re.search(re.escape(pattern), chunk["text"], re.I) is not None
+
+
+def score_retrieval(con, retriever, questions: list[tuple], k_search: int = DEPTH) -> list[dict]:
+    rows = []
+    for q_id, question, doc_ids, author, pattern in questions:
+        t0 = time.perf_counter()
+        hits = retriever.search(question, k_search)
+        seconds = time.perf_counter() - t0
+        ids = [cid for _, cid in hits]
+        chunks = fetch_chunks(con, ids)
+        ordered = [chunks[cid] for cid in ids if cid in chunks]
+        doc_rank = first_rank([c["doc_id"] in doc_ids for c in ordered])
+        passage_rank = first_rank([passage_hit(c, doc_ids, pattern) for c in ordered])
+        rows.append({
+            "q_id": q_id, "question": question, "doc_ids": doc_ids, "pattern": pattern,
+            "doc_rank": doc_rank, "passage_rank": passage_rank, "seconds": seconds,
+            "top": ordered[0]["heading"] if ordered else "(nothing)",
+        })
+    return rows
+
+
+def mean_reciprocal(ranks: list[int | None]) -> float:
+    return sum((1 / r) if r else 0.0 for r in ranks) / len(ranks)
+
+
+def recall_at(ranks: list[int | None], k: int) -> float:
+    return sum(1 for r in ranks if r and r <= k) / len(ranks)
+
+
+def retrieval_summary(rows: list[dict]) -> dict:
+    passage = [r["passage_rank"] for r in rows]
+    docs = [r["doc_rank"] for r in rows]
+    out = {
+        "n": len(rows),
+        "passage_mrr": mean_reciprocal(passage),
+        "doc_mrr": mean_reciprocal(docs),
+        "seconds": sum(r["seconds"] for r in rows) / len(rows),
+    }
+    for k in RECALL_KS:
+        out[f"p@{k}"] = recall_at(passage, k)
+        out[f"d@{k}"] = recall_at(docs, k)
+    return out
+
+
+def rubric(answer: str, pattern: str | None, chunks: list[dict]) -> tuple[int, str]:
+    """3-point rubric: gold fact, a real citation, and supported-or-abstained."""
+    if not answer or answer.startswith("[no answer"):
+        return 0, "no answer"
+    fact = bool(pattern and re.search(re.escape(pattern), answer, re.I) is not None)
+    cited = bool(re.findall(r"\[wp:[^\]]+\]", answer))
+    supported = bool(pattern and any(re.search(re.escape(pattern), c["text"], re.I) for c in chunks))
+    abstain = re.search(r"do not contain|does not contain|not contain the answer|cannot find|don't know",
+                        answer, re.I) is not None
+    support_point = (supported and fact) or ((not supported) and abstain and not fact)
+    notes = []
+    notes.append("fact" if fact else "missed fact")
+    notes.append("cited" if cited else "no citation")
+    notes.append("supported" if support_point else "unsupported")
+    return int(fact) + int(cited) + int(support_point), ", ".join(notes)
+
+
+def judge(question: str, pattern: str | None, chunks: list[dict], answer: str) -> tuple[int | None, str]:
+    """LLM judge for a spot check. Returns (0-2 or None, one-line reason)."""
+    if not pattern:
+        return None, "no answer_pattern provided"
+    sources = []
+    for c in chunks:
+        body = c["text"].split("\n", 1)[-1].replace("\n", " ")
+        sources.append(f"[{c['chunk_id']}] {c['heading']}: {body[:500]}")
+    prompt = (
+        "Grade this RAG answer against the gold fact. Use only the sources.\n"
+        f"Gold fact (a phrase the true passage contains): {pattern}\n"
+        f"Question: {question}\n\n"
+        "Sources:\n" + "\n".join(sources) + "\n\n"
+        f"Answer:\n{answer}\n\n"
+        "Score 2 if the answer states the gold fact and the sources support it, "
+        "1 if it is only partly right, 0 if it misses or contradicts the gold fact.\n"
+        "Reply in exactly two lines:\nSCORE: <0, 1, or 2>\nREASON: <one sentence>"
+    )
+    try:
+        reply = call_llm(prompt)
+    except SystemExit as e:
+        return None, str(e)[:200]
+    score = re.search(r"SCORE:\s*([012])", reply or "")
+    reason = re.search(r"REASON:\s*(.+)", reply or "")
+    if not score:
+        return None, (reply or "judge returned nothing")[:200]
+    return int(score.group(1)), (reason.group(1).strip() if reason else reply.strip()[:200])
+
+
+def answer_one(retriever, question: str, k: int) -> tuple[str | None, list[dict]]:
+    chunks = retriever.retrieve(question, k)
+    if not llm_configured():
+        return None, chunks
+    try:
+        reply = call_llm(build_prompt(question, chunks))
+    except SystemExit as e:
+        return f"[no answer: {e}]", chunks
+    return reply, chunks
+
+
+def fmt(x: float) -> str:
+    return f"{x:.2f}"
+
+
+def winner_text(summaries: list[dict], answer_means: dict[str, float | None]) -> str:
+    """Pick a winner from passage MRR, then the answer rubric, then speed."""
+    ranked = sorted(summaries, key=lambda s: (
+        round(s["passage_mrr"], 2),
+        answer_means.get(s["name"]) or -1,
+        -s["seconds"],
+    ), reverse=True)
+    best, other = ranked[0], ranked[1]
+    reasons = []
+    if round(best["passage_mrr"], 2) > round(other["passage_mrr"], 2):
+        reasons.append(
+            f"passage MRR@10 is {fmt(best['passage_mrr'])} vs runner-up {other['name']} ({fmt(other['passage_mrr'])}) "
+            f"(recall@3 {fmt(best['p@3'])} vs {fmt(other['p@3'])})"
+        )
+    else:
+        reasons.append(
+            f"passage MRR@10 is tied at {fmt(best['passage_mrr'])} with {other['name']} "
+            f"(recall@3 {fmt(best['p@3'])} vs {fmt(other['p@3'])})"
+        )
+    ba, oa = answer_means.get(best["name"]), answer_means.get(other["name"])
+    if ba is not None and oa is not None and abs(ba - oa) >= 0.05:
+        reasons.append(f"mean answer rubric {ba:.2f}/3 vs {oa:.2f}/3")
+    elif ba is not None and oa is not None:
+        reasons.append(f"mean answer rubric is essentially tied ({ba:.2f}/3 vs {oa:.2f}/3)")
+    reasons.append(f"mean retrieval time {best['seconds'] * 1000:.0f} ms vs {other['seconds'] * 1000:.0f} ms")
+    if best["name"].startswith("ivf"):
+        why = (
+            "IVF matched or beat the other retrievers on the gold passages while searching only "
+            f"{DEFAULT_PROBE} cluster lists instead of every chunk."
+        )
+    elif best["name"].startswith("brute"):
+        why = (
+            "Brute force scores every chunk, keeping passages that IVF's probed lists or keyword search missed. "
+            "Exact vector search is the better configuration on this question set."
+        )
+    elif best["name"].startswith("bm25"):
+        why = (
+            "BM25 exact keyword matching outperformed dense vector retrieval on the exact terms "
+            "and phrasing in this question set."
+        )
+    elif best["name"].startswith("hybrid"):
+        why = (
+            "Hybrid rank fusion combined BM25 lexical matching with IVF semantic search, "
+            "capturing gold passages that either method missed alone."
+        )
+    else:
+        why = "It achieved the strongest overall balance of passage MRR, answer quality, and latency."
+    return f"**{best['name']}** won. {'; '.join(reasons)}. {why}"
+
+
+def write_report(path: str, db_note: str, questions: list[tuple], summaries: list[dict],
+                 rows_by: dict, answers_by: dict, judges_by: dict, use_llm: bool) -> None:
+    authors = ", ".join(sorted({q[3] for q in questions if q[3]})) or "unknown"
+    config_desc = ", ".join(
+        f"`{name}` ({kind}" + (f", probe {probe}" if kind in ("ivf", "hybrid") else "") + f", k={k})"
+        for name, kind, k, probe in CONFIGS
+    )
+    lines = [
+        "# Evaluation",
+        "",
+        f"- Questions: {len(questions)} (author: {authors}), each with a source doc id and a gold passage pattern",
+        f"- Corpus: {db_note}",
+        f"- Answer model: {LLM_MODEL if use_llm else 'not called'}",
+        f"- Configurations: {config_desc}, chunk config `{DEFAULT_CONFIG}`",
+        "",
+        "## Retrieval",
+        "",
+        "Passage metrics require the chunk to come from the labeled document and to contain the gold pattern. "
+        "Document metrics only require the right article.",
+        "",
+        "| config | n | P@1 | P@3 | P@5 | P@10 | passage MRR | doc MRR | ms/query |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for s in summaries:
+        lines.append(
+            f"| {s['name']} | {s['n']} | {fmt(s['p@1'])} | {fmt(s['p@3'])} | {fmt(s['p@5'])} | "
+            f"{fmt(s['p@10'])} | {fmt(s['passage_mrr'])} | {fmt(s['doc_mrr'])} | {s['seconds'] * 1000:.0f} |"
+        )
+    misses = [r for r in rows_by[summaries[0]["name"]] if not r["passage_rank"] or r["passage_rank"] > 3]
+    lines += ["", f"Passage misses in the top 3 for `{summaries[0]['name']}`: {len(misses)}.", ""]
+    for r in misses:
+        lines.append(f"- {r['q_id']} passage rank {r['passage_rank'] or '-'} ({r['pattern']}): {r['question']}")
+
+    answer_means: dict[str, float | None] = {}
+    lines += ["", "## Answer quality", ""]
+    if not use_llm:
+        lines.append("No answers were generated (`--no-llm` or no API key). The rubric and judge were skipped.")
+        for s in summaries:
+            answer_means[s["name"]] = None
+    else:
+        lines += [
+            "Rubric, 1 point each: the answer contains the gold pattern, it cites a chunk id, "
+            "and it is supported by the retrieved chunks (or it abstains when the pattern is absent).",
+            "",
+            "| config | mean rubric (0-3) | spot-check judge (0-2) |",
+            "|---|---:|---:|",
+        ]
+        for s in summaries:
+            name = s["name"]
+            scores = [a["rubric"] for a in answers_by[name]]
+            answer_means[name] = sum(scores) / len(scores)
+            judged = [j["score"] for j in judges_by[name] if j["score"] is not None]
+            judge_mean = f"{sum(judged) / len(judged):.2f}" if judged else "n/a"
+            lines.append(f"| {name} | {answer_means[name]:.2f} | {judge_mean} |")
+        lines += ["", "### Spot checks", ""]
+        for name in answers_by:
+            lines.append(f"#### {name}")
+            lines.append("")
+            for j in judges_by[name]:
+                score = "-" if j["score"] is None else str(j["score"])
+                lines.append(f"- **{j['q_id']}** judge {score}/2. {j['reason']}")
+                lines.append(f"  - Q: {j['question']}")
+                snippet = (j["answer"] or "").replace("\n", " ")
+                if len(snippet) > 280:
+                    snippet = snippet[:280] + "…"
+                lines.append(f"  - A: {snippet}")
+            lines.append("")
+
+    lines += ["## Which won", "", winner_text(summaries, answer_means), ""]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--retriever", choices=RETRIEVERS, default="ivf")
     p.add_argument("--model", default="minilm")
     p.add_argument("--config", default=DEFAULT_CONFIG)
-    p.add_argument("--probe", type=int, default=DEFAULT_PROBE)
-    p.add_argument("--team", choices=["own", "partner", "all"], default="all")
     p.add_argument("--questions", default=QUESTIONS_CSV)
-    p.add_argument("-q", "--quiet", action="store_true", help="scores only")
+    p.add_argument("--team", choices=["own", "partner", "all"], default="all")
+    p.add_argument("--no-llm", action="store_true", help="retrieval scores only")
+    p.add_argument("--out", default=os.path.join(HERE, "evaluation_report.md"))
     args = p.parse_args()
 
-    con = connect()
+    con = open_db()
     load_questions(con, args.questions)
-    retriever = make_retriever(con, args.retriever, args.model, args.config, args.probe)
     where = "" if args.team == "all" else f"WHERE author = '{args.team}'"
-    questions = con.execute(f"""SELECT q_id, question, relevant_doc_ids, author,
-                                       answer_pattern FROM eval_questions {where}
-                                ORDER BY q_id""").fetchall()
- 
-    label = args.retriever + ("" if args.retriever == "bm25" else f" {retriever.model}")
-    if args.retriever in ("ivf", "hybrid"):          # hybrid searches the IVF index too
-        label += f" probe={args.probe}"
-    run_id = f"{datetime.datetime.now().isoformat(timespec='seconds')} {label} {args.config}"
+    questions = con.execute(f"""
+        SELECT q_id, question, relevant_doc_ids, author, answer_pattern
+        FROM eval_questions {where}
+        ORDER BY q_id
+    """).fetchall()
 
-    results = []   # per question: (q_id, team, recalls, doc_rank, passage_rank, has_pattern, ...)
-    for q_id, question, relevant, team, pattern in questions:
+    # if len(questions) < 25:
+    #     raise SystemExit(f"need at least 25 questions, found {len(questions)}")
+
+    n_docs, n_chunks = con.execute(
+        "SELECT (SELECT count(*) FROM documents), (SELECT count(*) FROM chunks WHERE config = ?)",
+        [args.config]).fetchone()
+    db_note = f"{n_docs} documents, {n_chunks} `{args.config}` chunks"
+    use_llm = not args.no_llm and llm_configured()
+    if not args.no_llm and not use_llm:
+        print("No LLM API key configured (see rag.py): retrieval scores only.")
+
+    summaries, rows_by, answers_by, judges_by = [], {}, {}, {}
+    for name, kind, k, probe in CONFIGS:
+        print(f"\n== {name} ==")
         t0 = time.time()
-        hits = retriever.search(question, DEPTH)
-        seconds = time.time() - t0
-        ids = [cid for _, cid in hits]
-        chunks = fetch_chunks(con, ids)
-        docs = [chunks[cid]["doc_id"] for cid in ids]
-        rel = set(relevant)
-        recalls = {k: len(rel & set(docs[:k])) / len(rel) for k in RECALL_KS}
-        doc_rank = first_rank([d in rel for d in docs])
-        passage_rank = None
-        if pattern:
-            passage_rank = first_rank([d in rel and re.search(pattern, chunks[cid]["text"]) is not None
-                                       for d, cid in zip(docs, ids)])
-        results.append((q_id, team, recalls, doc_rank, passage_rank, bool(pattern),
-                        question, chunks[ids[0]]["heading"] if ids else "(nothing)"))
-        con.execute("INSERT INTO eval_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [run_id, q_id, args.retriever, retriever.model, args.config,
-                     args.probe if args.retriever in ("ivf", "hybrid") else None,
-                     ids, doc_rank, passage_rank, seconds])
+        retriever = make_retriever(con, kind, args.model, args.config, probe)
+        print(f"loaded in {time.time() - t0:.1f}s")
+        rows = score_retrieval(con, retriever, questions)
+        summary = retrieval_summary(rows)
+        summary["name"] = name
+        summaries.append(summary)
+        rows_by[name] = rows
+        print(f"  passage R@3 {summary['p@3']:.2f}  MRR {summary['passage_mrr']:.2f}  "
+              f"doc MRR {summary['doc_mrr']:.2f}")
+        answers_by[name], judges_by[name] = [], []
+        if not use_llm:
+            continue
+        for row in rows:
+            answer, chunks = answer_one(retriever, row["question"], k)
+            score, note = rubric(answer or "", row["pattern"], chunks[:k])
+            answers_by[name].append({"q_id": row["q_id"], "rubric": score, "note": note, "answer": answer})
+            print(f"  {row['q_id']} rubric {score}/3  {note}")
+            if row["q_id"] in SPOT_CHECKS:
+                j_score, reason = judge(row["question"], row["pattern"], chunks[:k], answer or "")
+                judges_by[name].append({
+                    "q_id": row["q_id"], "question": row["question"],
+                    "score": j_score, "reason": reason, "answer": answer,
+                })
+                print(f"    judge {j_score}: {reason[:120]}")
 
-    print(f"run: {run_id}\n")
-    print(f"   {'questions':<10}{'n':>4}" + "".join(f"{'R@' + str(k):>7}" for k in RECALL_KS)
-          + f"{'MRR@10':>8}{'pass@3':>8}{'passMRR':>9}")
-    teams = sorted({r[1] for r in results})
-    for team in (["all"] + teams if len(teams) > 1 else teams):
-        rows = [r for r in results if team == "all" or r[1] == team]
-        n = len(rows)
-        line = f"   {team:<10}{n:>4}"
-        for k in RECALL_KS:
-            line += f"{sum(r[2][k] for r in rows) / n:>7.2f}"
-        line += f"{sum(1 / r[3] for r in rows if r[3]) / n:>8.2f}"
-        with_pattern = [r for r in rows if r[5]]
-        if with_pattern:
-            m = len(with_pattern)
-            line += f"{sum(1 for r in with_pattern if r[4] and r[4] <= 3) / m:>8.2f}"
-            line += f"{sum(1 / r[4] for r in with_pattern if r[4]) / m:>9.2f}"
-        print(line)
-
-    if args.quiet:
-        return
-    misses = [r for r in results if not r[3] or r[3] > 3 or (r[5] and (not r[4] or r[4] > 3))]
-    print(f"\n   {len(misses)} questions where the answer is not in the top 3:")
-    for q_id, team, recalls, doc_rank, passage_rank, has_pattern, question, top in misses:
-        print(f"   {q_id}  doc rank {doc_rank or '-'}, passage rank "
-              f"{(passage_rank or '-') if has_pattern else 'n/a'}:  {question}\n"
-              f"           top result: {top}")
-    print("\n   Per-question results are in the eval_results table, run_id above.")
+    write_report(args.out, db_note, questions, summaries, rows_by, answers_by, judges_by, use_llm)
+    print("\n" + winner_text(summaries, {
+        s["name"]: (sum(a["rubric"] for a in answers_by[s["name"]]) / len(answers_by[s["name"]])
+                    if answers_by[s["name"]] else None)
+        for s in summaries
+    }))
+    print(f"wrote {args.out}")
 
 
 if __name__ == "__main__":
     main()
-
-
