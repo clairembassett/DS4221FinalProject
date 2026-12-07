@@ -3,6 +3,7 @@ and the LLM's cited answer for each.
 
     python3 milestone.py                  # writes ../milestone_examples.md
     python3 milestone.py --retriever brute
+    python3 milestone.py --retriever hybrid   # bm25 + ivf, rank fusion
     python3 milestone.py --no-llm         # retrieved chunks only
 
 Edit QUERIES to the five examples your team wants to show.
@@ -18,7 +19,7 @@ import time
 
 from db import connect
 from rag import (DEFAULT_CONFIG, DEFAULT_PROBE, LLM_MODEL, build_prompt, call_llm,
-                 llm_configured, make_retriever)
+                 llm_configured, make_retriever, RETRIEVERS)
 
 QUERIES = [
     "When was the University of Chicago founded?",
@@ -34,7 +35,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-k", type=int, default=3)
-    p.add_argument("--retriever", choices=["ivf", "brute", "bm25"], default="ivf")
+    p.add_argument("--retriever", choices=RETRIEVERS, default="ivf")
     p.add_argument("--model", default="minilm")
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--probe", type=int, default=DEFAULT_PROBE)
@@ -58,6 +59,8 @@ def main():
         setup += f" over `{retriever.model}`"
         if args.retriever == "ivf":
             setup += f", {len(retriever.index.lists)} lists, probe {args.probe}"
+        elif args.retriever == "hybrid":
+            setup += f" + BM25, Reciprocal Rank Fusion (k={retriever.rrf_k}), probe {args.probe}"
     lines = ["# Retrieval milestone: example queries", "",
              f"- Corpus: {n_docs} documents, {n_chunks} chunks (config `{args.config}`), in DuckDB",
              f"- Retriever: {setup}",
